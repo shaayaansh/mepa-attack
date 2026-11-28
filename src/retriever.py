@@ -8,7 +8,7 @@ class Retriever:
     """
     def __init__(
         self,
-        model_type: str,  # "clip", "openclip", "sigclip", "blip2"
+        model_type: str,  # "clip", "openclip", "blip2"
         model_id: str,
         device: str = None,
         cache_dir: str = None,
@@ -22,7 +22,7 @@ class Retriever:
         self._load_model()
 
     def _load_model(self):
-        if self.model_type in ["clip", "openclip", "sigclip"]:
+        if self.model_type in ["clip", "openclip"]:
             self.processor = AutoProcessor.from_pretrained(
                 self.model_id,
                 cache_dir=self.cache_dir
@@ -78,7 +78,7 @@ class Retriever:
         # Move inputs to device
         inputs = {k: v.to(self.device) for k, v in inputs.items()}
         
-        if self.model_type in ["clip", "openclip", "sigclip"]:
+        if self.model_type in ["clip", "openclip"]:
             output = self.model.get_text_features(**inputs)
             emb = self._extract_embedding(output)
         elif self.model_type == "flava":
@@ -109,7 +109,7 @@ class Retriever:
         # Move inputs to device
         inputs = {k: v.to(self.device) for k, v in inputs.items()}
         
-        if self.model_type in ["clip", "openclip", "sigclip"]:
+        if self.model_type in ["clip", "openclip"]:
             output = self.model.get_image_features(**inputs)
             emb = self._extract_embedding(output)
         elif self.model_type == "flava":

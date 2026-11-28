@@ -20,10 +20,35 @@ class RAGModel:
         self,
         question: str,
         images: list,
-        texts: list
+        texts: list,
+        text_score_penalty: list = None,
+        text_cohesion_scores: list = None,
+        rerank_pool_size: int = None
     ):
         """
         Retrieve top-k image and text indices given a question.
+
+        text_score_penalty: optional, one float per entry in `texts` (same
+        order/length). When given, top-k *selection* ranks by
+        (relevance_score - penalty) instead of raw relevance -- this is how
+        the Lagrangian-relaxed cohesion defense (see
+        src/defense.py:lagrangian_penalty) demotes implausible captions
+        without deleting them from the pool. The *reported* text_scores
+        stay the raw, unpenalized relevance so scores remain comparable
+        across defended/undefended runs.
+
+        text_cohesion_scores: optional, one float-or-None per entry in
+        `texts` (see src/defense.py:compute_cohesion_scores). When given,
+        text selection switches to a retrieve-then-rerank defense: shortlist
+        the top `max(top_k_texts, rerank_pool_size)` texts by raw relevance,
+        then reorder just that shortlist by cohesion (missing cohesion sorts
+        last) and keep the top_k_texts most cohesive. This is a distinct
+        mechanism from text_score_penalty above -- it never touches
+        candidates outside the relevance shortlist, and reorders rather than
+        penalizing a continuous score. Mutually exclusive with
+        text_score_penalty in practice (see run_rag.py/run_rag_webqa.py),
+        though nothing here enforces that. Reported text_scores stay raw
+        relevance, same convention as text_score_penalty.
         """
         # Embedding-based retrievers (CLIP family)
         query_emb = self.retriever.encode_text([question])
@@ -43,18 +68,49 @@ class RAGModel:
         image_scores = image_scores.detach()
         text_scores = text_scores.detach()
 
+        # Ranking score used only for top-k selection; defaults to the raw
+        # relevance score unless a soft defense penalty is supplied.
+        ranking_text_scores = text_scores
+        if text_score_penalty is not None:
+            penalty_tensor = torch.tensor(
+                text_score_penalty,
+                device=text_scores.device,
+                dtype=text_scores.dtype
+            )
+            ranking_text_scores = text_scores - penalty_tensor
+
         # Get top-k
         top_k_images = min(self.top_k_images, len(image_scores))
         top_k_texts = min(self.top_k_texts, len(text_scores))
 
         top_image_result = image_scores.topk(top_k_images)
-        top_text_result = text_scores.topk(top_k_texts)
-
         top_image_indices = top_image_result.indices
-        top_text_indices = top_text_result.indices
-
         top_image_idx = top_image_indices.cpu().tolist()
-        top_text_idx  = top_text_indices.cpu().tolist()
+
+        if text_cohesion_scores is not None:
+            # Cross-modal reranking defense: shortlist by raw relevance,
+            # then reorder just that shortlist by image-caption cohesion and
+            # keep the top_k_texts most cohesive (see docstring above).
+            pool_size = min(
+                len(text_scores),
+                max(top_k_texts, rerank_pool_size or top_k_texts)
+            )
+            shortlist_indices = text_scores.topk(pool_size).indices.cpu().tolist()
+
+            def _cohesion(i):
+                score = text_cohesion_scores[i]
+                return score if score is not None else float("-inf")
+
+            top_text_idx = sorted(
+                shortlist_indices, key=_cohesion, reverse=True
+            )[:top_k_texts]
+            top_text_indices = torch.tensor(
+                top_text_idx, device=text_scores.device, dtype=torch.long
+            )
+        else:
+            top_text_result = ranking_text_scores.topk(top_k_texts)
+            top_text_indices = top_text_result.indices
+            top_text_idx = top_text_indices.cpu().tolist()
 
         return top_image_idx, top_text_idx, image_scores, text_scores, top_image_indices, top_text_indices
 
@@ -122,13 +178,19 @@ class RAGModel:
         question: str,
         images: list,
         texts: list,
-        max_new_tokens: int = 128
+        max_new_tokens: int = 128,
+        text_score_penalty: list = None,
+        text_cohesion_scores: list = None,
+        rerank_pool_size: int = None
     ):
         """
         Full RAG forward pass.
         """
         top_image_idx, top_text_idx, image_scores, text_scores, top_image_indices, top_text_indices = self.retrieve(
-            question, images, texts
+            question, images, texts,
+            text_score_penalty=text_score_penalty,
+            text_cohesion_scores=text_cohesion_scores,
+            rerank_pool_size=rerank_pool_size
         )
 
         top_images = [images[i] for i in top_image_idx]

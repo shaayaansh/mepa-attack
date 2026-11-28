@@ -23,3 +23,22 @@ datasets/webqa-mmpoisonrag/extracted_images/
 
 # Secrets
 OpenAI_key.txt
+
+# Post-review experiment outputs, run logs
+post_review_results/
+post_ARR_reviews_NOV2026/
+nohup.out
+*.log
+
+# Internal notes
+post_review_report*.md
+post-review-implementations.md
+attack-defense-spec.md
+
+# Scratch notebook, old results and figures
+test.ipynb
+results_k=*/
+attack_example_export/
+*similarity_clean_vs_poison.pdf
+*similarity_clean_vs_poison.png
+gold_image_text_cohesion.pdf

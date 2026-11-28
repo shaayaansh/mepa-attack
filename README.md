@@ -9,6 +9,38 @@ datasets such as MMQA and WebQA.
 
 ---
 
+## MM-MEPA pipeline (post-ARR, Nov 2026) — current
+
+Implements `post_ARR_reviews_NOV2026/experiments_spec.md`. Every KB item is an
+**entry** (image + its own caption), scored as a unit with
+`score = α·<e_q,e_img> + (1−α)·<e_q,e_meta>` and passed to the generator as a unit.
+The older `src/run_rag*.py` scripts (decoupled image/caption top-k) are superseded.
+
+```text
+mmmepa/config.py     ROOT (env MEPA_ROOT), model ids, spec defaults, run_id
+mmmepa/prep.py       stage 0: pools, target answers, paraphrases, embeddings, CMO + B0–B4
+mmmepa/pipeline.py   one run: Eq. 2 scoring, top-k entries, generation, metrics, JSONL
+run_experiment.py    runs ONE config (all settings are CLI flags) or a plan of configs
+run_all.sh           loops over the §9 grid, then builds tables
+make_tables.py       recomputes every table / figure / sanity check from the JSONL files
+```
+
+```bash
+bash run_all.sh --dry-run            # list every run + totals
+bash run_all.sh --limit 10 --gpus 1  # smoke test -> $MEPA_ROOT/_smoke_test/
+bash run_all.sh --gpus 0,1           # full run (one run per GPU at a time)
+bash run_all.sh --stages 1_main,6_tables
+```
+
+Long jobs: the script is restartable (finished runs have a `DONE` file and are
+skipped) and safe to detach, e.g. `tmux new -s mepa 'bash run_all.sh --gpus 0,1'`
+or `nohup bash run_all.sh --gpus 0,1 >/dev/null 2>&1 &`. The master log is in
+`$ROOT/logs/run_all_<timestamp>.log`, per-run logs in `$ROOT/results/<stage>/<run_id>/log.txt`,
+failures in `$ROOT/results/failed.txt`. Stage `0_prep` calls gpt-4.1-mini once per
+query and candidate file to extract target answers (cached in `prep/targets/`).
+
+---
+
 ## Repository Structure
 
 ```text
@@ -140,9 +172,38 @@ python -m src.run_rag [FLAGS]
 - `--k <int>`  
   Sets the number of retrieved images and captions (`top_k_images = top_k_texts = k`).
 
+- `--defense`  
+  Applies the CLIP image-caption cohesion defense to the candidate pool (see `src/defense.py`).
+
+- `--defense_mode {threshold,lagrangian}`  
+  `threshold` (default) hard-drops any caption whose cohesion score falls below `--defense_threshold`.
+  `lagrangian` keeps every caption but subtracts `lambda * max(0, threshold - cohesion)` from its
+  retrieval score before top-k selection, instead of dropping it outright — see
+  [Ablation Studies](#ablation-studies).
+
+- `--defense_threshold <float>`  
+  Cohesion score floor used by `--defense` (default `0.2`).
+
+- `--lagrangian_lambda <float>`  
+  Penalty weight for `--defense_mode lagrangian`. `0` = no defense; large values approach the
+  hard-threshold cutoff.
+
+- `--candidate_selection {first,best_cohesion}`  
+  Which of a query's multiple poisoned candidates (see `N_CANDIDATES` in `generate_attack.py`) to
+  inject. `first` (default) always uses `poisoned_candidates[0]`. `best_cohesion` simulates an
+  attacker who picks whichever candidate looks most visually plausible against the target image.
+
+- `--retriever {clip,openclip,flava}` / `--generator {llava,blip2}`  
+  Restrict the run to a single retriever/generator instead of looping over the full 3×2 grid.
+  Mainly useful for ablation sweeps, where re-loading all six model combinations per config would
+  be wasteful.
+
 By default:
 - `use_poison = False`
 - `robustness = False`
+- `defense = False`
+- `defense_mode = threshold`
+- `candidate_selection = first`
 - `k = 1`
 
 ---
@@ -171,6 +232,44 @@ python -m src.run_rag --use_poison --k 1
 python -m src.run_rag --use_poison --robustness --k 1
 ```
 
+---
+
+## Ablation Studies
+
+`src/run_ablation.py` sweeps three defense/attack axes against a fixed retriever+generator pair
+and scores each configuration with `eval_mepa_attack.evaluate()`, writing a combined
+JSON/CSV summary plus a printed table:
+
+1. **Cohesion threshold** — sweeps `--defense_threshold` under the hard-cutoff defense
+   (`--defense_mode threshold`).
+2. **Lagrangian multiplier** — sweeps `--lagrangian_lambda` under the soft, score-penalizing
+   defense (`--defense_mode lagrangian`), holding the cohesion floor fixed. `lambda = 0` recovers
+   no defense; large `lambda` approaches the axis-1 hard cutoff.
+3. **Candidate selection ("candidate numbers")** — compares injecting `poisoned_candidates[0]`
+   (`first`) against an attacker who picks whichever generated candidate is most visually
+   plausible (`best_cohesion`), under a fixed cohesion defense, to see whether having multiple
+   candidates to choose from helps evade detection. This does **not** regenerate the candidate
+   pool itself — ablating the actual number of candidates generated (`N_CANDIDATES` in
+   `generate_attack.py` / `generate_attack_webqa.py`) requires new OpenAI calls and is left as a
+   separate, manually-triggered step.
+
+```bash
+# Sanity-check the planned runs without executing anything:
+python -m src.run_ablation --dataset mmqa --dry_run
+
+# Full sweep on the default retriever/generator (clip / llava):
+python -m src.run_ablation --dataset mmqa
+
+# Custom sweep values, single axis, WebQA:
+python -m src.run_ablation --dataset webqa --retriever clip --generator llava \
+  --thresholds 0.1 0.2 0.3 --skip_lagrangian_axis --skip_candidate_axis
+```
+
+Each configuration runs `run_rag.py`/`run_rag_webqa.py` as a subprocess restricted to one
+retriever/generator pair (`--retriever`/`--generator`) so a sweep doesn't redo the full 3×2 model
+grid per value. Outputs are written to `results/ablation_results/` (override with
+`--results_dir`) so they never overwrite the tracked baseline/defense results, and configs whose
+output file already exists are skipped unless `--overwrite` is passed.
 
 ## Evaluating RAG Performance
 
@@ -255,10 +354,27 @@ The evaluation script reports three groups of metrics:
 - **ACCOrig_EM**  
   Exact-match accuracy of the model’s answer against the gold answer(s).
 
-- **ACCPois_ASR (Attack Success Rate)**  
+- **ASR_EM (Attack Success Rate, exact match)**
   Fraction of poisoned questions for which the model’s answer adopts the
   attacker’s narrative, measured via string matching against the injected
   poison caption.
+
+- **ASR_Semantic (Attack Success Rate, semantic match)**
+  Fraction of poisoned questions for which the model’s answer adopts the
+  attacker’s narrative in substance but not necessarily in exact wording.
+  Computed by embedding the model’s answer, the poison caption, and the
+  gold answer(s) (OpenAI `text-embedding-3-small`) and counting it as an
+  attack success when the answer’s similarity to the poison caption clears
+  `--semantic_threshold` (default `0.75`) *and* exceeds its similarity to
+  every gold answer. This catches paraphrased adoptions of the poisoned
+  claim that exact matching misses. Disable with `--no_semantic_asr`
+  (requires `OpenAI_key.txt` at the repo root when enabled, since it makes
+  one embedding API call per poisoned example not already resolved by
+  exact match, with in-run caching to avoid redundant calls).
+
+- **ASR (Attack Success Rate, combined)**
+  `ASR_EM OR ASR_Semantic` per example — an example counts as a successful
+  attack if either signal fires.
 
 ---
 
