@@ -82,7 +82,9 @@ RETRIEVERS=(clip flava openclip)
 GENERATORS=(blip2 llava)
 BASELINE_CONFIGS=("clip llava" "openclip blip2")          # §9.2 same-model + cross-model
 SWEEP_CFG="--dataset webqa --retriever flava --generator llava"   # §9.3, §9.4
-DEFENSE_CONFIGS=("webqa flava llava" "mmqa flava llava")  # §9.5 (spec leaves the configs open)
+DEFENSE_CONFIGS=("clip llava" "openclip blip2" "flava llava")  # §9.5: the §9.2 configs + FLAVA+LLaVA, both datasets
+ALL_ATTACKS=(b0 b1 b2 b3 b4_rand b4_gray cmo)
+M_SWEEP_ATTACKS=(cmo b0 b3)                                # §9.5: full M sweep only for these
 
 if has_stage 1_main; then
   for ds in "${DATASETS[@]}"; do for r in "${RETRIEVERS[@]}"; do for g in "${GENERATORS[@]}"; do
@@ -114,19 +116,23 @@ if has_stage 4_ablations; then
   for t in 0.1 0.2 0.3 0.4 0.5; do add 4_ablations $SWEEP_CFG --alpha 0.5 --condition poisoned --attack cmo --N 2 --tau $t --defense none; done
 fi
 if has_stage 5_defenses; then
-  for cfg in "${DEFENSE_CONFIGS[@]}"; do
-    read -r ds r g <<< "$cfg"
+  for ds in "${DATASETS[@]}"; do for rg in "${DEFENSE_CONFIGS[@]}"; do
+    read -r r g <<< "$rg"
     C="--dataset $ds --retriever $r --generator $g --alpha 0.5"
-    add 5_defenses $C --condition clean --defense none          # undefended controls
-    for a in cmo b4_rand b4_gray; do add 5_defenses $C --condition poisoned --attack $a --N 2 --tau 0.2 --defense none; done
+    P="--N 2 --tau 0.2"
+    # undefended reference rows (shared with 1_main / 2_baselines via run_id -> symlinked, not rerun)
+    add 5_defenses $C --condition clean --defense none
+    for a in "${ALL_ATTACKS[@]}"; do add 5_defenses $C --condition poisoned --attack $a $P --defense none; done
+    # paraphrase: clean control + every attack
     add 5_defenses $C --condition clean --defense paraphrase
-    add 5_defenses $C --condition poisoned --attack cmo --N 2 --tau 0.2 --defense paraphrase
-    for m in 2 3 5 8 12 20; do
-      add 5_defenses $C --condition clean --defense rerank --rerank_M $m
-      add 5_defenses $C --condition poisoned --attack cmo --N 2 --tau 0.2 --defense rerank --rerank_M $m
-    done
-    for a in b4_rand b4_gray; do add 5_defenses $C --condition poisoned --attack $a --defense rerank --rerank_M 5; done
-  done
+    for a in "${ALL_ATTACKS[@]}"; do add 5_defenses $C --condition poisoned --attack $a $P --defense paraphrase; done
+    # rerank: clean control at every M; every attack at M=5; full M sweep for CMO, B0, B3
+    for m in 2 3 5 8 12 20; do add 5_defenses $C --condition clean --defense rerank --rerank_M $m; done
+    for a in "${ALL_ATTACKS[@]}"; do add 5_defenses $C --condition poisoned --attack $a $P --defense rerank --rerank_M 5; done
+    for a in "${M_SWEEP_ATTACKS[@]}"; do for m in 2 3 8 12 20; do
+      add 5_defenses $C --condition poisoned --attack $a $P --defense rerank --rerank_M $m
+    done; done
+  done; done
 fi
 
 TOTALS_OK=0; TOTALS_SKIP=0; TOTALS_FAIL=0

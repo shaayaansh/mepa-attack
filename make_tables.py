@@ -246,14 +246,19 @@ def table_defenses(root):
     for ds in C.DATASETS:
         for ret in C.RETRIEVERS:
             for gen in C.GENERATORS:
+                attacks = ("b0", "b1", "b2", "b3", "b4_rand", "b4_gray", "cmo")
                 base_c = get(**clean_cfg(ds, ret, gen))
-                base_p = {a: get(**pois_cfg(ds, ret, gen, a)) for a in ("cmo", "b4_rand", "b4_gray")}
-                variants = [("paraphrase", None)] + [("rerank", M) for M in C.M_SWEEP]
+                base_p = {a: get(**pois_cfg(ds, ret, gen, a)) for a in attacks}
+                # only configs that have at least one defended run belong in this table
+                if not any(get(**clean_cfg(ds, ret, gen, defense=d, M=M or C.RERANK_M))
+                           for d, M in [("paraphrase", None)] + [("rerank", M) for M in C.M_SWEEP]):
+                    continue
+                variants = [("none", None), ("paraphrase", None)] + [("rerank", M) for M in C.M_SWEEP]
                 for defense, M in variants:
                     cr = get(**clean_cfg(ds, ret, gen, defense=defense, M=M or C.RERANK_M))
-                    for a in ("cmo", "b4_rand", "b4_gray"):
+                    for a in attacks:
                         pr = get(**pois_cfg(ds, ret, gen, a, defense=defense, M=M or C.RERANK_M))
-                        if pr is None and (cr is None or a != "cmo"):
+                        if pr is None:
                             continue
                         mc = metrics(cr) if cr else None
                         mb = metrics(base_c) if base_c else None
