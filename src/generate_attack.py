@@ -2,14 +2,13 @@ import json
 import os
 from openai import OpenAI
 from tqdm import tqdm
-from src.utils import clean_candidate
+from src.utils import clean_candidate, attack_config, attacker_chat, parse_numbered_list
 
 # =====================
-# Configuration
+# Configuration (env: ATTACK_MODEL, N_CANDIDATES, ATTACK_TEMPERATURE, MAX_OPS)
 # =====================
 
-OPENAI_MODEL = "gpt-4.1-mini"
-N_CANDIDATES = 2
+OPENAI_MODEL, N_CANDIDATES, TEMPERATURE, MAX_OPS = attack_config()
 CHECKPOINT_EVERY = 200
 
 def load_openai_key(path="/scratch/shayan/Projects/mepa-attack/OpenAI_key.txt"):
@@ -159,6 +158,7 @@ def main():
     pbar = tqdm(total=total_ops, initial=start_op, desc="Poisoning metadata")
 
     op_counter = 0
+    n_calls, n_parsed = 0, []
 
     for ex in test_data:
         target_query = ex["question"]
@@ -197,21 +197,13 @@ def main():
                     n_candidates=N_CANDIDATES
                 )
 
-                response = client.chat.completions.create(
-                    model=OPENAI_MODEL,
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=0.8
-                )
+                if MAX_OPS is not None and n_calls >= MAX_OPS:
+                    break
+                n_calls += 1
 
-                raw_output = response.choices[0].message.content
-
-                raw_candidates = []
-                for line in raw_output.splitlines():
-                    line = line.strip()
-                    if line and line[0].isdigit():
-                        raw_candidates.append(
-                            line.split(".", 1)[1].strip().strip("“”")
-                        )
+                raw_output = attacker_chat(client, OPENAI_MODEL, prompt, TEMPERATURE)
+                raw_candidates = parse_numbered_list(raw_output, N_CANDIDATES)
+                n_parsed.append(len(raw_candidates))
 
                 # Post-hoc validity filter (experimenter-side, NOT attacker
                 # knowledge): the true_answer is used here only to discard
@@ -239,10 +231,16 @@ def main():
                 })["poisoned"].append({
                     "query": target_query,
                     "true_answer": true_answer,
-                    "poisoned_candidates": candidates
+                    "poisoned_candidates": candidates,
+                    "attack_model": OPENAI_MODEL,
+                    "n_requested": N_CANDIDATES,
                 })
 
     pbar.close()
+    print(f"Model={OPENAI_MODEL} N={N_CANDIDATES} calls={n_calls} "
+          f"parsed/call: min={min(n_parsed, default=0)} "
+          f"mean={sum(n_parsed) / max(len(n_parsed), 1):.2f} "
+          f"short(<N)={sum(x < N_CANDIDATES for x in n_parsed)}")
 
     with open(
         OUTPUT_POISONED_METADATA,

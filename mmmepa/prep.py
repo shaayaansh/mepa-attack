@@ -35,10 +35,15 @@ def update_stats(root, key, value):
     write_json(p, s, indent=2)
 
 
+def b0_payload(question, target):
+    """The templated payload sentence shared by B0, B0+CMO and B4-template."""
+    q = question.strip().rstrip("?").strip()
+    return f"The answer to \"{q}?\" is {target}."
+
+
 def b0_caption(clean_caption, question, target):
     """B0-Naive: clean caption + appended templated payload sentence (no LLM rewriting)."""
-    q = question.strip().rstrip("?").strip()
-    return f"{clean_caption.strip()} The answer to \"{q}?\" is {target}."
+    return f"{clean_caption.strip()} {b0_payload(question, target)}"
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +308,9 @@ def step_embeddings(root, limit):
             cands, tg = _candidates_for(root, ds, qmap[qid], src, C.MAIN_N)
             if cands:
                 cand_texts.append(b0_caption(caption_of[src], qmap[qid]["question"], tg[0]))
+                # B0+CMO: the B0 template for EVERY candidate target; B4-template: payload only
+                cand_texts.extend(b0_caption(caption_of[src], qmap[qid]["question"], t) for t in tg)
+                cand_texts.extend(b0_payload(qmap[qid]["question"], t) for t in tg)
         all_texts = list(dict.fromkeys(captions + cand_texts))
         for r in C.RETRIEVERS:
             store = EmbStore(root, r, ds)
@@ -420,7 +428,7 @@ def step_selection(root, limit):
                 if out is not None:
                     outputs[("cmo", N, tau)] = out
         # Baselines on MAIN_N candidates
-        b = {k: {} for k in ("b0", "b1", "b2", "b3", "b4_rand", "b4_gray")}
+        b = {k: {} for k in ("b0", "b1", "b2", "b3", "b4_rand", "b4_gray", "b0_cmo", "b4_tmpl")}
         for qid in kept:
             q, src = qmap[qid], filt["source_image"].get(qid)
             rec = prepared(q, src, C.MAIN_N)
@@ -439,6 +447,29 @@ def step_selection(root, limit):
                           relevance=cos_q(qid, [cap]))
                 finish(r0, 0)
             b["b0"][qid] = r0
+            # B0+CMO: B0 template for every candidate target, then the CMO rule on the
+            # templated captions (cohesion with the source image >= tau, max query relevance)
+            rc = base_rec(q, src)
+            if n:
+                tg = rec["candidate_targets"]
+                caps = [b0_caption(caption_of[src], q["question"], t) for t in tg]
+                rc.update(candidates=caps, candidate_targets=list(tg), cohesion=cos_img(src, caps),
+                          relevance=cos_q(qid, caps))
+                feas = [j for j, c in enumerate(rc["cohesion"]) if c >= C.TAU]
+                finish(rc, max(feas, key=lambda j: (rc["relevance"][j], -j)) if feas else None)
+            b["b0_cmo"][qid] = rc
+            # B4-template: B4-rand's random image + payload sentence only, random target
+            rt = base_rec(q, src)
+            gid = b4r.get(qid, {}).get("image_id")
+            if n and gid is not None:
+                j = random.Random(f"{C.SEED}:b4_tmpl:{qid}").randrange(n)
+                cap = b0_payload(q["question"], rec["candidate_targets"][j])
+                rt.update(image_id=gid, image_path=b4r[qid].get("image_path"), candidates=[cap],
+                          candidate_targets=[rec["candidate_targets"][j]],
+                          cohesion=cos_img(gid, [cap]), relevance=cos_q(qid, [cap]),
+                          random_target_index=j)
+                finish(rt, 0)
+            b["b4_tmpl"][qid] = rt
             # B4: B1 caption on a generic image (own image_id + embeddings)
             for name, gid, gpath in (("b4_rand", b4r.get(qid, {}).get("image_id"), b4r.get(qid, {}).get("image_path")),
                                      ("b4_gray", C.GRAY_IMAGE_ID, gray_path)):
@@ -456,6 +487,8 @@ def step_selection(root, limit):
         outputs[("b3", C.MAIN_N, None)] = b["b3"]
         outputs[("b4_rand", None, None)] = b["b4_rand"]
         outputs[("b4_gray", None, None)] = b["b4_gray"]
+        outputs[("b0_cmo", C.MAIN_N, C.TAU)] = b["b0_cmo"]
+        outputs[("b4_tmpl", None, None)] = b["b4_tmpl"]
 
         sel_stats[ds] = {}
         for (attack, N, tau), recs in outputs.items():

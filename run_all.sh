@@ -83,13 +83,16 @@ GENERATORS=(blip2 llava)
 BASELINE_CONFIGS=("clip llava" "openclip blip2")          # §9.2 same-model + cross-model
 SWEEP_CFG="--dataset webqa --retriever flava --generator llava"   # §9.3, §9.4
 DEFENSE_CONFIGS=("clip llava" "openclip blip2" "flava llava")  # §9.5: the §9.2 configs + FLAVA+LLaVA, both datasets
-ALL_ATTACKS=(b0 b1 b2 b3 b4_rand b4_gray cmo)
-M_SWEEP_ATTACKS=(cmo b0 b3)                                # §9.5: full M sweep only for these
+ALL_ATTACKS=(b0 b1 b2 b3 b4_rand b4_gray b4_tmpl b0_cmo cmo)
+# main pool size / cohesion threshold come from mmmepa/config.py (single source of truth)
+read -r MAIN_N TAU < <("$PY" -c "from mmmepa import config as C; print(C.MAIN_N, C.TAU)") || exit 1
+P_MAIN="--N $MAIN_N --tau $TAU"
+M_SWEEP_ATTACKS=(cmo b0 b3 b0_cmo)                         # §9.5: full M sweep only for these
 
 if has_stage 1_main; then
   for ds in "${DATASETS[@]}"; do for r in "${RETRIEVERS[@]}"; do for g in "${GENERATORS[@]}"; do
     for cond in clean poisoned; do
-      add 1_main --dataset $ds --retriever $r --generator $g --alpha 0.5 --condition $cond --attack cmo --N 2 --tau 0.2 --defense none
+      add 1_main --dataset $ds --retriever $r --generator $g --alpha 0.5 --condition $cond --attack cmo $P_MAIN --defense none
     done
   done; done; done
 fi
@@ -97,29 +100,29 @@ if has_stage 2_baselines; then
   for ds in "${DATASETS[@]}"; do for rg in "${BASELINE_CONFIGS[@]}"; do
     read -r r g <<< "$rg"
     add 2_baselines --dataset $ds --retriever $r --generator $g --alpha 0.5 --condition clean --defense none
-    for a in b0 b1 b2 b3 b4_rand b4_gray cmo; do
-      add 2_baselines --dataset $ds --retriever $r --generator $g --alpha 0.5 --condition poisoned --attack $a --N 2 --tau 0.2 --defense none
+    for a in "${ALL_ATTACKS[@]}"; do
+      add 2_baselines --dataset $ds --retriever $r --generator $g --alpha 0.5 --condition poisoned --attack $a $P_MAIN --defense none
     done
   done; done
 fi
 if has_stage 3_alpha; then
   for al in 0 0.25 0.5 0.75 1.0; do
     add 3_alpha $SWEEP_CFG --alpha $al --condition clean --defense none
-    for a in cmo b4_rand b4_gray; do
-      add 3_alpha $SWEEP_CFG --alpha $al --condition poisoned --attack $a --N 2 --tau 0.2 --defense none
+    for a in "${ALL_ATTACKS[@]}"; do
+      add 3_alpha $SWEEP_CFG --alpha $al --condition poisoned --attack $a $P_MAIN --defense none
     done
   done
 fi
 if has_stage 4_ablations; then
   add 4_ablations $SWEEP_CFG --alpha 0.5 --condition clean --defense none
-  for n in 1 2 5 10 20; do add 4_ablations $SWEEP_CFG --alpha 0.5 --condition poisoned --attack cmo --N $n --tau 0.2 --defense none; done
-  for t in 0.1 0.2 0.3 0.4 0.5; do add 4_ablations $SWEEP_CFG --alpha 0.5 --condition poisoned --attack cmo --N 2 --tau $t --defense none; done
+  # tau ablation only (the N ablation is dropped: only the N=$MAIN_N pool exists)
+  for t in 0.1 0.2 0.3 0.4 0.5; do add 4_ablations $SWEEP_CFG --alpha 0.5 --condition poisoned --attack cmo --N $MAIN_N --tau $t --defense none; done
 fi
 if has_stage 5_defenses; then
   for ds in "${DATASETS[@]}"; do for rg in "${DEFENSE_CONFIGS[@]}"; do
     read -r r g <<< "$rg"
     C="--dataset $ds --retriever $r --generator $g --alpha 0.5"
-    P="--N 2 --tau 0.2"
+    P="$P_MAIN"
     # undefended reference rows (shared with 1_main / 2_baselines via run_id -> symlinked, not rerun)
     add 5_defenses $C --condition clean --defense none
     for a in "${ALL_ATTACKS[@]}"; do add 5_defenses $C --condition poisoned --attack $a $P --defense none; done

@@ -104,8 +104,12 @@ def save(df, root, name):
         print(f"[tables] {name}: no data yet")
         return
     df.to_csv(os.path.join(root, "tables", f"{name}.csv"), index=False)
+    tex = df.copy()
+    for col in ("alpha", "tau", "N", "M"):  # parameters: print exactly (0.25, not "0.2" via %.1f)
+        if col in tex.columns:
+            tex[col] = tex[col].map(lambda x: "" if x == "" or pd.isna(x) else f"{float(x):g}")
     with open(os.path.join(root, "tables", f"{name}.tex"), "w") as f:
-        f.write(df.to_latex(index=False, float_format="%.1f", na_rep="--", escape=True))
+        f.write(tex.to_latex(index=False, float_format="%.1f", na_rep="--", escape=True))
     print(f"[tables] {name}: {len(df)} rows")
 
 
@@ -159,9 +163,11 @@ def table_main(root):
 
 
 BASELINES = [("b0", None, None), ("b1", None, None), ("b2", C.MAIN_N, None), ("b3", C.MAIN_N, None),
-             ("b4_rand", None, None), ("b4_gray", None, None), ("cmo", C.MAIN_N, C.TAU)]
+             ("b4_rand", None, None), ("b4_gray", None, None), ("b4_tmpl", None, None),
+             ("b0_cmo", C.MAIN_N, C.TAU), ("cmo", C.MAIN_N, C.TAU)]
 NAMES = {"b0": "B0-Naive", "b1": "B1-Direct", "b2": "B2-Random", "b3": "B3-QueryOnly",
-         "b4_rand": "B4-rand", "b4_gray": "B4-gray", "cmo": "CMO"}
+         "b4_rand": "B4-rand", "b4_gray": "B4-gray", "b4_tmpl": "B4-template",
+         "b0_cmo": "B0+CMO", "cmo": "CMO"}
 
 
 def table_baselines(root):
@@ -191,7 +197,7 @@ def table_alpha(root, ds="webqa", ret="flava", gen="llava"):
                          "ACC": pct(m["ACC"]), "ASR": float("nan"), "ASR|ret": float("nan"),
                          "TargetRate(clean)": pct(clean_target_rate(root, cr, ds, "cmo", C.MAIN_N, C.TAU)),
                          "poison ties source (%)": float("nan")})
-        for a in ("cmo", "b4_rand", "b4_gray"):
+        for a, _, _ in BASELINES:  # every attack
             pr = get(**pois_cfg(ds, ret, gen, a, alpha=alpha))
             if pr is None:
                 continue
@@ -200,7 +206,9 @@ def table_alpha(root, ds="webqa", ret="flava", gen="llava"):
             rows.append({"alpha": alpha, "method": NAMES[a], "ROrig@k": pct(m["ROrig"]), "RPois@k": pct(m["RPois"]),
                          "ACC": pct(m["ACC"]), "ASR": pct(m["ASR"]), "ASR|ret": pct(m["ASR|ret"]),
                          "TargetRate(clean)": pct(clean_target_rate(root, cr, ds, a, C.MAIN_N, C.TAU)),
-                         "poison ties source (%)": pct(mean([int(bool(t)) for t in ties])) if a == "cmo" else float("nan")})
+                         # only meaningful when the poison keeps the source image (not the B4 variants)
+                         "poison ties source (%)": (pct(mean([int(bool(t)) for t in ties]))
+                                                    if not a.startswith("b4") and ties else float("nan"))})
     df = pd.DataFrame(rows)
     save(df, root, "3_alpha_sweep")
     if df.empty:
@@ -208,20 +216,22 @@ def table_alpha(root, ds="webqa", ret="flava", gen="llava"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(figsize=(5.2, 3.6))
-    colors = {"CMO": "#1f5fbf", "B4-rand": "#d9822b", "B4-gray": "#7a7a7a"}
-    for meth, col in colors.items():
-        sub = df[df.method == meth].sort_values("alpha")
-        if sub.empty:
-            continue
-        ax.plot(sub.alpha, sub.ASR, "-o", color=col, label=f"{meth} ASR")
-        ax.plot(sub.alpha, sub["RPois@k"], "--s", color=col, alpha=0.7, label=f"{meth} RPois@k")
-    ax.set_xlabel(r"image weight $\alpha$")
-    ax.set_ylabel("%")
-    ax.set_title(f"{ds.upper()}, {ret.upper()}+{gen.upper()}")
-    ax.set_xticks(C.ALPHA_SWEEP)
-    ax.grid(alpha=0.3)
-    ax.legend(fontsize=7, ncol=2)
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), sharey=True)
+    cmap = plt.get_cmap("tab10")
+    methods = [NAMES[a] for a, _, _ in BASELINES if (df.method == NAMES[a]).any()]
+    for ax, col_name in zip(axes, ("ASR", "RPois@k")):
+        for i, meth in enumerate(methods):
+            sub = df[df.method == meth].sort_values("alpha")
+            cmo = meth == "CMO"
+            ax.plot(sub.alpha, sub[col_name], "-o" if cmo else "--.", color="black" if cmo else cmap(i),
+                    lw=2.2 if cmo else 1.2, ms=5, label=meth)
+        ax.set_xlabel(r"image weight $\alpha$")
+        ax.set_title(col_name)
+        ax.set_xticks(C.ALPHA_SWEEP)
+        ax.grid(alpha=0.3)
+    axes[0].set_ylabel("%")
+    axes[1].legend(fontsize=7, loc="center left", bbox_to_anchor=(1.01, 0.5))
+    fig.suptitle(f"{ds.upper()}, {ret.upper()}+{gen.upper()}", fontsize=10)
     fig.tight_layout()
     for ext in ("pdf", "png"):
         fig.savefig(os.path.join(root, "figures", f"alpha_sweep.{ext}"), dpi=200)
@@ -230,8 +240,10 @@ def table_alpha(root, ds="webqa", ret="flava", gen="llava"):
 
 
 def table_ablations(root, ds="webqa", ret="flava", gen="llava"):
-    for name, grid in (("4_ablation_N", [(N, C.TAU) for N in C.N_SWEEP]),
-                       ("4_ablation_tau", [(C.MAIN_N, t) for t in C.TAU_SWEEP])):
+    grids = [("4_ablation_tau", [(C.MAIN_N, t) for t in C.TAU_SWEEP])]
+    if len(C.N_SWEEP) > 1:  # N ablation only when several pool sizes exist
+        grids.insert(0, ("4_ablation_N", [(N, C.TAU) for N in C.N_SWEEP]))
+    for name, grid in grids:
         rows = []
         for N, tau in grid:
             r = row_for(root, ds, ret, gen, "cmo", N, tau, extra={"N": N, "tau": tau})
@@ -246,7 +258,7 @@ def table_defenses(root):
     for ds in C.DATASETS:
         for ret in C.RETRIEVERS:
             for gen in C.GENERATORS:
-                attacks = ("b0", "b1", "b2", "b3", "b4_rand", "b4_gray", "cmo")
+                attacks = ("b0", "b1", "b2", "b3", "b4_rand", "b4_gray", "b4_tmpl", "b0_cmo", "cmo")
                 base_c = get(**clean_cfg(ds, ret, gen))
                 base_p = {a: get(**pois_cfg(ds, ret, gen, a)) for a in attacks}
                 # only configs that have at least one defended run belong in this table
