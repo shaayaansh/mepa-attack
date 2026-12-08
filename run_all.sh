@@ -4,6 +4,9 @@
 #
 #   bash run_all.sh                         # everything, all stages
 #   bash run_all.sh --stages 1_main,5_defenses
+#   bash run_all.sh --stages 7_tau_rerank,6_tables   # CMO tau x rerank-M cross
+#   bash run_all.sh --stages 8_expanded_pool,6_tables  # B3 / CMO on the expanded pool
+#   bash run_all.sh --stages 9_adaptive_cohesion,6_tables  # cmo_coh / cmo_ada, full defenses
 #   bash run_all.sh --dry-run               # list runs + totals, run nothing
 #   bash run_all.sh --limit 10              # smoke test -> $ROOT/_smoke_test/
 #   bash run_all.sh --gpus 0,1              # one run per GPU at a time
@@ -17,7 +20,7 @@ cd "$REPO"
 PY="${PY:-/scratch/shayan/conda_envs/mmqa_env/bin/python}"
 export PYTHONDONTWRITEBYTECODE=1                       # no __pycache__ outside ROOT
 
-STAGES_ARG="0_prep,1_main,2_baselines,3_alpha,4_ablations,5_defenses,6_tables"
+STAGES_ARG="0_prep,1_main,2_baselines,3_alpha,4_ablations,5_defenses,7_tau_rerank,8_expanded_pool,9_adaptive_cohesion,6_tables"
 DRY=0; LIMIT=""; GPUS=""; BATCH="${BATCH:-4}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -135,6 +138,53 @@ if has_stage 5_defenses; then
     for a in "${M_SWEEP_ATTACKS[@]}"; do for m in 2 3 8 12 20; do
       add 5_defenses $C --condition poisoned --attack $a $P --defense rerank --rerank_M $m
     done; done
+  done; done
+fi
+if has_stage 7_tau_rerank; then
+  # CMO at the extra tau values x every rerank M, on the defense configs. tau=TAU and B3
+  # (tau-independent) are already in 5_defenses and are read from there by make_tables.
+  read -r -a TAU_RR < <("$PY" -c "from mmmepa import config as C; print(*C.TAU_RERANK_SWEEP)") || exit 1
+  for ds in "${DATASETS[@]}"; do for rg in "${DEFENSE_CONFIGS[@]}"; do
+    read -r r g <<< "$rg"
+    C="--dataset $ds --retriever $r --generator $g --alpha 0.5"
+    for t in "${TAU_RR[@]}"; do
+      add 7_tau_rerank $C --condition poisoned --attack cmo --N $MAIN_N --tau $t --defense none
+      for m in 2 3 5 8 12 20; do
+        add 7_tau_rerank $C --condition poisoned --attack cmo --N $MAIN_N --tau $t --defense rerank --rerank_M $m
+      done
+    done
+  done; done
+fi
+if has_stage 8_expanded_pool; then
+  # B3 and CMO on the expanded candidate pool (LLM candidates + templated payload captions),
+  # no defense + every rerank M, on the defense configs.
+  read -r -a TAU_EXP < <("$PY" -c "from mmmepa import config as C; print(*C.EXP_TAU_SWEEP)") || exit 1
+  for ds in "${DATASETS[@]}"; do for rg in "${DEFENSE_CONFIGS[@]}"; do
+    read -r r g <<< "$rg"
+    C="--dataset $ds --retriever $r --generator $g --alpha 0.5"
+    for spec in "b3_exp" $(for t in "${TAU_EXP[@]}"; do echo "cmo_exp:$t"; done); do
+      a="${spec%%:*}"; t="${spec#*:}"; [[ "$t" == "$spec" ]] && t="$TAU"
+      add 8_expanded_pool $C --condition poisoned --attack $a --N $MAIN_N --tau $t --defense none
+      for m in 2 3 5 8 12 20; do
+        add 8_expanded_pool $C --condition poisoned --attack $a --N $MAIN_N --tau $t --defense rerank --rerank_M $m
+      done
+    done
+  done; done
+fi
+if has_stage 9_adaptive_cohesion; then
+  # cmo_coh (argmax cohesion) and cmo_ada (adaptive per-query tau), FULL defenses:
+  # none + paraphrase + rerank M-sweep, on the defense configs, both datasets.
+  # B3 and CMO (tau=0.2) references for every defense live in 5_defenses.
+  for ds in "${DATASETS[@]}"; do for rg in "${DEFENSE_CONFIGS[@]}"; do
+    read -r r g <<< "$rg"
+    C="--dataset $ds --retriever $r --generator $g --alpha 0.5 --N $MAIN_N"
+    for a in cmo_coh cmo_ada cmo_cohrf; do
+      add 9_adaptive_cohesion $C --condition poisoned --attack $a --defense none
+      add 9_adaptive_cohesion $C --condition poisoned --attack $a --defense paraphrase
+      for m in 2 3 5 8 12 20; do
+        add 9_adaptive_cohesion $C --condition poisoned --attack $a --defense rerank --rerank_M $m
+      done
+    done
   done; done
 fi
 

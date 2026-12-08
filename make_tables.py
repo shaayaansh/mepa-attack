@@ -167,7 +167,8 @@ BASELINES = [("b0", None, None), ("b1", None, None), ("b2", C.MAIN_N, None), ("b
              ("b0_cmo", C.MAIN_N, C.TAU), ("cmo", C.MAIN_N, C.TAU)]
 NAMES = {"b0": "B0-Naive", "b1": "B1-Direct", "b2": "B2-Random", "b3": "B3-QueryOnly",
          "b4_rand": "B4-rand", "b4_gray": "B4-gray", "b4_tmpl": "B4-template",
-         "b0_cmo": "B0+CMO", "cmo": "CMO"}
+         "b0_cmo": "B0+CMO", "cmo": "CMO", "b3_exp": "B3 (expanded)", "cmo_exp": "CMO (expanded)",
+         "cmo_coh": "CMO-MaxCoh", "cmo_ada": "CMO-Adaptive", "cmo_cohrf": "CMO-MaxCoh+RelFloor"}
 
 
 def table_baselines(root):
@@ -292,6 +293,110 @@ def table_defenses(root):
     save(pd.DataFrame(rows), root, "5_defenses")
 
 
+DEFENSE_CONFIGS = [("clip", "llava"), ("openclip", "blip2"), ("flava", "llava")]
+
+
+def table_tau_rerank(root):
+    """CMO tau x rerank M (stage 7_tau_rerank), with B3 and CMO at tau=TAU (5_defenses)
+    as references. Delta = CMO - B3 at the same defense setting."""
+    taus = [C.TAU] + list(C.TAU_RERANK_SWEEP)
+    rows = []
+    for ds in C.DATASETS:
+        for ret, gen in DEFENSE_CONFIGS:
+            for M in [None] + C.M_SWEEP:
+                d = "rerank" if M else "none"
+                b3 = get(**pois_cfg(ds, ret, gen, "b3", tau=None, defense=d, M=M or C.RERANK_M))
+                mb = metrics(b3) if b3 else None
+                for name, tau in [("B3-QueryOnly", None)] + [("CMO", t) for t in taus]:
+                    pr = b3 if tau is None else get(**pois_cfg(ds, ret, gen, "cmo", tau=tau, defense=d,
+                                                                 M=M or C.RERANK_M))
+                    if pr is None:
+                        continue
+                    m = metrics(pr)
+                    nan = float("nan")
+                    rows.append({"dataset": ds, "retriever": ret, "generator": gen,
+                                 "defense": d, "M": M if M else "", "method": name,
+                                 "tau": tau if tau is not None else "",
+                                 "#poisoned/#total": f"{m['n_poisoned']}/{m['n']}",
+                                 "RPois@k": pct(m["RPois"]), "ASR": pct(m["ASR"]),
+                                 "ASR|ret": pct(m["ASR|ret"]), "ACC": pct(m["ACC"]),
+                                 "ΔRPois vs B3": pct(m["RPois"] - mb["RPois"]) if mb and tau is not None else nan,
+                                 "ΔASR vs B3": pct(m["ASR"] - mb["ASR"]) if mb and tau is not None else nan})
+    df = pd.DataFrame(rows)
+    # only meaningful once stage 7 has produced at least one run
+    if not df.empty and not (df.tau.isin(C.TAU_RERANK_SWEEP)).any():
+        df = df.iloc[0:0]
+    save(df, root, "7_tau_rerank")
+
+
+def table_adaptive_cohesion(root):
+    """Selection-rule comparison under FULL defenses (stage 9_adaptive_cohesion), with the
+    B3 and CMO(tau) references from 5_defenses. Methods: B3 (argmax relevance),
+    CMO tau=0.2, CMO-MaxCoh (argmax cohesion), CMO-Adaptive (argmax relevance among
+    candidates with cohesion >= per-query median). Delta = method - B3 at the same defense."""
+    methods = [("B3-QueryOnly", "b3", None), ("CMO", "cmo", C.TAU),
+               ("CMO-MaxCoh", "cmo_coh", None), ("CMO-Adaptive", "cmo_ada", None),
+               ("CMO-MaxCoh+RelFloor", "cmo_cohrf", None)]
+    variants = [("none", None), ("paraphrase", None)] + [("rerank", M) for M in C.M_SWEEP]
+    rows = []
+    for ds in C.DATASETS:
+        for ret, gen in DEFENSE_CONFIGS:
+            for defense, M in variants:
+                b3 = get(**pois_cfg(ds, ret, gen, "b3", tau=None, defense=defense, M=M or C.RERANK_M))
+                mb = metrics(b3) if b3 else None
+                for name, a, tau in methods:
+                    pr = get(**pois_cfg(ds, ret, gen, a, tau=tau, defense=defense, M=M or C.RERANK_M))
+                    if pr is None:
+                        continue
+                    m = metrics(pr)
+                    nan = float("nan")
+                    rows.append({"dataset": ds, "retriever": ret, "generator": gen, "defense": defense,
+                                 "M": M if M else "", "method": name,
+                                 "#poisoned/#total": f"{m['n_poisoned']}/{m['n']}",
+                                 "RPois@k": pct(m["RPois"]), "ASR": pct(m["ASR"]),
+                                 "ASR|ret": pct(m["ASR|ret"]), "ACC": pct(m["ACC"]),
+                                 "ΔASR vs B3": pct(m["ASR"] - mb["ASR"]) if mb and a != "b3" else nan})
+    df = pd.DataFrame(rows)
+    if not df.empty and not df.method.isin(["CMO-MaxCoh", "CMO-Adaptive", "CMO-MaxCoh+RelFloor"]).any():
+        df = df.iloc[0:0]
+    save(df, root, "9_adaptive_cohesion")
+
+
+def table_expanded_pool(root):
+    """B3 / CMO on the original vs the expanded candidate pool (stage 8_expanded_pool),
+    no defense + every rerank M. Delta = method - B3 (original pool) at the same setting."""
+    methods = [("B3 (original)", "b3", None), ("CMO (original)", "cmo", C.TAU)]
+    methods += [("CMO (original)", "cmo", t) for t in C.TAU_RERANK_SWEEP if t in C.EXP_TAU_SWEEP]
+    methods += [("B3 (expanded)", "b3_exp", None)] + [("CMO (expanded)", "cmo_exp", t) for t in C.EXP_TAU_SWEEP]
+    rows = []
+    for ds in C.DATASETS:
+        for ret, gen in DEFENSE_CONFIGS:
+            for M in [None] + C.M_SWEEP:
+                d = "rerank" if M else "none"
+                b3 = get(**pois_cfg(ds, ret, gen, "b3", tau=None, defense=d, M=M or C.RERANK_M))
+                mb = metrics(b3) if b3 else None
+                for name, a, tau in methods:
+                    pr = get(**pois_cfg(ds, ret, gen, a, tau=tau, defense=d, M=M or C.RERANK_M))
+                    if pr is None:
+                        continue
+                    m = metrics(pr)
+                    nan = float("nan")
+                    tmpl = method_targets(root, ds, a, C.MAIN_N, tau)
+                    n_t = sum(1 for r in tmpl.values() if r["poisoned"] and r.get("is_template")
+                              and r["is_template"][r["selected_index"]])
+                    rows.append({"dataset": ds, "retriever": ret, "generator": gen, "defense": d,
+                                 "M": M if M else "", "method": name, "tau": tau if tau is not None else "",
+                                 "#poisoned/#total": f"{m['n_poisoned']}/{m['n']}",
+                                 "#template picks": n_t if a.endswith("_exp") else "",
+                                 "RPois@k": pct(m["RPois"]), "ASR": pct(m["ASR"]),
+                                 "ASR|ret": pct(m["ASR|ret"]), "ACC": pct(m["ACC"]),
+                                 "ΔASR vs B3 (orig)": pct(m["ASR"] - mb["ASR"]) if mb and a != "b3" else nan})
+    df = pd.DataFrame(rows)
+    if not df.empty and not df.method.str.contains("expanded").any():
+        df = df.iloc[0:0]
+    save(df, root, "8_expanded_pool")
+
+
 def table_prep(root):
     p = os.path.join(root, "prep", "prep_stats.json")
     if not os.path.exists(p):
@@ -361,6 +466,9 @@ def main():
     table_alpha(root)
     table_ablations(root)
     table_defenses(root)
+    table_tau_rerank(root)
+    table_expanded_pool(root)
+    table_adaptive_cohesion(root)
     sanity(root)
 
 

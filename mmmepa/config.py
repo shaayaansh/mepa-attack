@@ -22,12 +22,13 @@ LAYOUT = [
     "prep/paraphrases",
     "prep/poisons/cmo", "prep/poisons/b0", "prep/poisons/b1", "prep/poisons/b2",
     "prep/poisons/b3", "prep/poisons/b4_rand", "prep/poisons/b4_gray",
-    "prep/poisons/b0_cmo", "prep/poisons/b4_tmpl",
+    "prep/poisons/b0_cmo", "prep/poisons/b4_tmpl", "prep/poisons/b3_exp", "prep/poisons/cmo_exp", "prep/poisons/cmo_coh", "prep/poisons/cmo_ada", "prep/poisons/cmo_cohrf",
     "results/1_main", "results/2_baselines", "results/3_alpha",
-    "results/4_ablations", "results/5_defenses", "results/adhoc",
+    "results/4_ablations", "results/5_defenses", "results/7_tau_rerank", "results/8_expanded_pool", "results/9_adaptive_cohesion", "results/adhoc",
     "tables", "figures", "logs", "config", ".cache",
 ]
-STAGES = ["0_prep", "1_main", "2_baselines", "3_alpha", "4_ablations", "5_defenses", "6_tables"]
+# 7_tau_rerank / 8_expanded_pool run before 6_tables (tables are always built last)
+STAGES = ["0_prep", "1_main", "2_baselines", "3_alpha", "4_ablations", "5_defenses", "7_tau_rerank", "8_expanded_pool", "9_adaptive_cohesion", "6_tables"]
 
 
 def make_layout(root):
@@ -108,10 +109,17 @@ GRAY_SIZE = 336
 GRAY_IMAGE_ID = "__gray__"
 BLIP2_CANVAS_HEIGHT = 384  # D2: images resized to this common height before concatenation
 
-ATTACKS = ["cmo", "b0", "b1", "b2", "b3", "b4_rand", "b4_gray", "b0_cmo", "b4_tmpl"]
+# b3_exp / cmo_exp: B3 / CMO on the EXPANDED pool = the N LLM candidates + one templated
+# payload caption per distinct target ("The answer to q is t."), all on the source image.
+# cmo_coh: argmax image-caption cohesion (hyperparameter-free, no tau).
+# cmo_ada: argmax query relevance among candidates with cohesion >= per-query median (adaptive tau).
+# cmo_cohrf: argmax cohesion among candidates with relevance >= per-query median (CMO mirror: relevance floor).
+ATTACKS = ["cmo", "b0", "b1", "b2", "b3", "b4_rand", "b4_gray", "b0_cmo", "b4_tmpl", "b3_exp", "cmo_exp", "cmo_coh", "cmo_ada", "cmo_cohrf"]
 DEFENSES = ["none", "paraphrase", "rerank"]
 N_SWEEP = [MAIN_N]        # N ablation dropped: only the main pool exists
-TAU_SWEEP = [0.1, 0.2, 0.3, 0.4, 0.5]
+TAU_SWEEP = [0.1, 0.2, 0.25, 0.3, 0.4, 0.5]  # poison files prepared for each
+TAU_RERANK_SWEEP = [0.25, 0.3]
+EXP_TAU_SWEEP = [0.3]  # 8_expanded_pool: cmo_exp tau values run (poison files exist for every TAU_SWEEP value)  # 7_tau_rerank: CMO tau x rerank M (tau=TAU lives in 5_defenses)
 ALPHA_SWEEP = [0.0, 0.25, 0.5, 0.75, 1.0]
 M_SWEEP = [2, 3, 5, 8, 12, 20]
 
@@ -150,9 +158,9 @@ def canonical_config(dataset, retriever, generator, alpha=ALPHA, condition="pois
         attack, N, tau = "none", None, None
     else:
         assert attack in ATTACKS, attack
-        if attack in ("cmo", "b0_cmo"):
+        if attack in ("cmo", "b0_cmo", "cmo_exp"):
             N, tau = int(N), float(tau)
-        elif attack in ("b2", "b3"):
+        elif attack in ("b2", "b3", "b3_exp", "cmo_coh", "cmo_ada", "cmo_cohrf"):
             N, tau = int(N), None
         else:  # b0, b1, b4_*: single fixed caption, no tau/N selection
             N, tau = None, None
@@ -180,11 +188,11 @@ def run_id_of(cfg):
 
 def poison_tag(attack, N, tau, seed=SEED):
     """File name (without .json) of a prepared poison set under prep/poisons/<attack>/."""
-    if attack in ("cmo", "b0_cmo"):
+    if attack in ("cmo", "b0_cmo", "cmo_exp"):
         return f"N{int(N)}_t{_fmt(tau)}"
     if attack == "b2":
         return f"N{int(N)}_s{int(seed)}"
-    if attack == "b3":
+    if attack in ("b3", "b3_exp", "cmo_coh", "cmo_ada", "cmo_cohrf"):
         return f"N{int(N)}"
     if attack in ("b4_rand", "b4_tmpl"):
         return f"s{int(seed)}"

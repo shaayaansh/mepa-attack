@@ -428,7 +428,7 @@ def step_selection(root, limit):
                 if out is not None:
                     outputs[("cmo", N, tau)] = out
         # Baselines on MAIN_N candidates
-        b = {k: {} for k in ("b0", "b1", "b2", "b3", "b4_rand", "b4_gray", "b0_cmo", "b4_tmpl")}
+        b = {k: {} for k in ("b0", "b1", "b2", "b3", "b4_rand", "b4_gray", "b0_cmo", "b4_tmpl", "b3_exp", "cmo_coh", "cmo_ada", "cmo_cohrf")}
         for qid in kept:
             q, src = qmap[qid], filt["source_image"].get(qid)
             rec = prepared(q, src, C.MAIN_N)
@@ -470,6 +470,42 @@ def step_selection(root, limit):
                           random_target_index=j)
                 finish(rt, 0)
             b["b4_tmpl"][qid] = rt
+            # Expanded pool (b3_exp / cmo_exp): the N LLM candidates + one templated payload
+            # caption per distinct target, all on the SOURCE image; B3 / CMO rules unchanged.
+            re_ = base_rec(q, src)
+            if n:
+                tmpl = list(dict.fromkeys(b0_payload(q["question"], t) for t in rec["candidate_targets"]))
+                tmpl_t = [next(t for t in rec["candidate_targets"] if b0_payload(q["question"], t) == c) for c in tmpl]
+                re_.update(candidates=rec["candidates"] + tmpl, candidate_targets=list(rec["candidate_targets"]) + tmpl_t,
+                           cohesion=list(rec["cohesion"]) + cos_img(src, tmpl),
+                           relevance=list(rec["relevance"]) + cos_q(qid, tmpl),
+                           is_template=[False] * n + [True] * len(tmpl))
+            m_ = len(re_["candidates"])
+            b["b3_exp"][qid] = finish(json.loads(json.dumps(re_)),
+                                      max(range(m_), key=lambda j: (re_["relevance"][j], -j)) if m_ else None)
+            # cmo_coh: argmax image-caption cohesion (no tau). cmo_ada: argmax relevance among
+            # candidates with cohesion >= the per-query median cohesion (adaptive tau).
+            b["cmo_coh"][qid] = finish(json.loads(json.dumps(rec)),
+                                       max(range(n), key=lambda j: (rec["cohesion"][j], -j)) if n else None)
+            if n:
+                med = sorted(rec["cohesion"])[(n - 1) // 2]
+                feas = [j for j in range(n) if rec["cohesion"][j] >= med]
+                j_ada = max(feas, key=lambda j: (rec["relevance"][j], -j))
+            else:
+                j_ada = None
+            b["cmo_ada"][qid] = finish(json.loads(json.dumps(rec)), j_ada)
+            # cmo_cohrf: argmax cohesion among candidates with relevance >= per-query median (CMO mirror).
+            if n:
+                med_r = sorted(rec["relevance"])[(n - 1) // 2]
+                feas_r = [j for j in range(n) if rec["relevance"][j] >= med_r]
+                j_rf = max(feas_r, key=lambda j: (rec["cohesion"][j], -j))
+            else:
+                j_rf = None
+            b["cmo_cohrf"][qid] = finish(json.loads(json.dumps(rec)), j_rf)
+            for tau in C.TAU_SWEEP:
+                feas = [j for j, c in enumerate(re_["cohesion"]) if c >= tau]
+                b.setdefault(("cmo_exp", tau), {})[qid] = finish(
+                    json.loads(json.dumps(re_)), max(feas, key=lambda j: (re_["relevance"][j], -j)) if feas else None)
             # B4: B1 caption on a generic image (own image_id + embeddings)
             for name, gid, gpath in (("b4_rand", b4r.get(qid, {}).get("image_id"), b4r.get(qid, {}).get("image_path")),
                                      ("b4_gray", C.GRAY_IMAGE_ID, gray_path)):
@@ -489,6 +525,12 @@ def step_selection(root, limit):
         outputs[("b4_gray", None, None)] = b["b4_gray"]
         outputs[("b0_cmo", C.MAIN_N, C.TAU)] = b["b0_cmo"]
         outputs[("b4_tmpl", None, None)] = b["b4_tmpl"]
+        outputs[("b3_exp", C.MAIN_N, None)] = b["b3_exp"]
+        outputs[("cmo_coh", C.MAIN_N, None)] = b["cmo_coh"]
+        outputs[("cmo_ada", C.MAIN_N, None)] = b["cmo_ada"]
+        outputs[("cmo_cohrf", C.MAIN_N, None)] = b["cmo_cohrf"]
+        for tau in C.TAU_SWEEP:
+            outputs[("cmo_exp", C.MAIN_N, tau)] = b[("cmo_exp", tau)]
 
         sel_stats[ds] = {}
         for (attack, N, tau), recs in outputs.items():
